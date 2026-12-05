@@ -27,7 +27,11 @@
   // 站内 clean URL 才可点（与 notifications.js 同判据，拒 //）
   function safeHref(v) {
     const s = String(v || '').trim();
-    return s.charAt(0) === '/' && s.charAt(1) !== '/' && s.charAt(1) !== '\\' ? s : '';
+    if (!s || s.charAt(0) !== '/' || s.charAt(1) === '/' || s.charAt(1) === '\\' || /[\u0000-\u001f\\]/.test(s)) return '';
+    try {
+      const u = new URL(s, location.origin);
+      return u.origin === location.origin ? (u.pathname + u.search + u.hash) : '';
+    } catch (e) { return ''; }
   }
   function hrefOf(n) {
     const own = safeHref(n.link);

@@ -17,10 +17,18 @@
   }
   function toast(s) { const t = $('toast'); t.textContent = s; t.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => { t.hidden = true; }, 6000); }
 
+  function safeLink(v) {
+    const s = String(v || '').trim();
+    if (!s || s.charAt(0) !== '/' || s.charAt(1) === '/' || s.charAt(1) === '\\' || /[\u0000-\u001f\\]/.test(s)) return '';
+    try {
+      const u = new URL(s, location.origin);
+      if (u.origin !== location.origin) return '';
+      return u.pathname + u.search + u.hash;
+    } catch (e) { return ''; }
+  }
   function item(n) {
     const k = KIND[n.kind] || KIND.match;
-    // link 一律是站内 clean URL（登录回跳白名单已覆盖），不接受外部地址
-    const href = n.link && n.link.startsWith('/') && !n.link.startsWith('//') ? n.link : '';
+    const href = safeLink(n.link);
     return `<div class="notif ${n.read ? '' : 'unread'}" data-id="${n.id}"><span class="notif-icon" aria-hidden="true">${k.icon}</span><div class="notif-body"><b>${esc(n.title)}</b>${n.body ? `<p>${esc(n.body)}</p>` : ''}<div class="notif-meta"><span class="muted small">${esc(k.label)}</span><time datetime="${esc(n.created_at)}">${date(n.created_at)}</time>${href ? `<a class="notif-link" href="${esc(href)}" data-goto="${n.id}">查看 →</a>` : ''}</div></div></div>`;
   }
   function render() {

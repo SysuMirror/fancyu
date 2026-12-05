@@ -20,6 +20,19 @@ const N_TITLE = 80, N_BODY = 300, N_LINK = 200, N_DEDUP = 120;
 const MAX_ROWS = 20000;
 
 const fail = (status, msg) => { throw Object.assign(Error(msg), { status }); };
+// 站内路径。拒绝协议相对地址，以及浏览器会把反斜杠折成 //host 的写法。
+function sameSitePath(link) {
+  const s = String(link || '').trim();
+  if (!s || s.length > 200) return '';
+  if (s.charAt(0) !== '/' || s.charAt(1) === '/' || s.charAt(1) === '\\') return '';
+  if (/[\u0000-\u001f\\]/.test(s)) return '';
+  if (!/^\/[A-Za-z0-9_\-/?=&%.#]*$/.test(s)) return '';
+  try {
+    const u = new URL(s, 'https://fancyu.local');
+    if (u.origin !== 'https://fancyu.local') return '';
+  } catch (e) { return ''; }
+  return s;
+}
 const str = (v, n) => (v === undefined || v === null ? '' : String(v)).slice(0, n);
 const stamp = d => new Date(d).toISOString().slice(0, 19).replace('T', ' ');
 function parseJSON(v) {
@@ -104,8 +117,8 @@ function validateDraft(input) {
   const body = str(b.body, 20000);
   if (kind === 'notice' && !body.trim()) fail(400, '通知正文不能为空');
 
-  const link = str(b.link, 200).trim();
-  if (link && !/^\/(?!\/)/.test(link)) fail(400, '跳转链接只能是站内地址（以单个斜杠开头）');
+  const link = sameSitePath(str(b.link, 200).trim());
+  if (str(b.link, 200).trim() && !link) fail(400, '跳转链接只能是站内地址（以单个斜杠开头）');
 
   const audience = AUDIENCE_OK.includes(b.audience) ? b.audience : null;
   if (!audience) fail(400, '送达对象无效');
@@ -224,7 +237,8 @@ async function fanout(pool, id) {
     const ids = aud.map(r => Number(r.account_id));
     const title = str(a.title, N_TITLE);
     const body = str(a.summary || (a.kind === 'survey' ? '有一份问卷调研等你填写' : ''), N_BODY);
-    const link = str(a.link || (a.kind === 'survey' ? '/app-survey?id=' + id : '/notifications'), N_LINK);
+    const fallback = a.kind === 'survey' ? '/app-survey?id=' + id : '/notifications';
+    const link = str(sameSitePath(a.link) || fallback, N_LINK);
     try {
       for (let i = 0; i < ids.length; i += CHUNK) {
         const part = ids.slice(i, i + CHUNK);
@@ -305,7 +319,7 @@ async function cards(pool, accountId, limit = 10) {
       AND (a.end_at IS NULL OR a.end_at>=UTC_TIMESTAMP())
     ORDER BY a.published_at DESC, a.id DESC LIMIT ${n}`, [accountId, accountId]);
   return rows.map(r => ({ id: Number(r.id), kind: r.kind, title: r.title, summary: r.summary,
-    link: r.link, end_at: r.end_at, published_at: r.published_at, responded: !!Number(r.responded) }));
+    link: sameSitePath(r.link), end_at: r.end_at, published_at: r.published_at, responded: !!Number(r.responded) }));
 }
 async function detailFor(pool, accountId, id) {
   const [rows] = await pool.query(`SELECT a.id,a.kind,a.title,a.summary,a.body,a.link,a.questions,a.end_at,a.published_at,a.status,
@@ -320,7 +334,7 @@ async function detailFor(pool, accountId, id) {
   if (!Number(w[0].started) || !Number(w[0].not_ended)) fail(409, '内容不在展示时间内');
   const [mine] = await pool.execute('SELECT answers,submitted_at FROM announcement_responses WHERE announcement_id=? AND account_id=?', [id, accountId]);
   return { id: Number(a.id), kind: a.kind, title: a.title, summary: a.summary, body: a.body,
-    link: a.link, end_at: a.end_at, published_at: a.published_at,
+    link: sameSitePath(a.link), end_at: a.end_at, published_at: a.published_at,
     questions: parseJSON(a.questions) || [], responded: !!mine.length,
     my_answers: mine.length ? (parseJSON(mine[0].answers) || {}) : null,
     submitted_at: mine.length ? mine[0].submitted_at : null };
@@ -328,7 +342,7 @@ async function detailFor(pool, accountId, id) {
 
 module.exports = {
   KIND_OK, AUDIENCE_OK, Q_TYPES, MAX_QUESTIONS, MAX_OPTIONS, MAX_CUSTOM_USERS,
-  ensureSchema, validateDraft, validateQuestions, validateAnswers, parseJSON,
+  ensureSchema, validateDraft, validateQuestions, validateAnswers, parseJSON, sameSitePath,
   resolveAudience, snapshotAudience, fanout, aggregateStats, nonResponders, cards, detailFor,
   chunk: CHUNK,
 };

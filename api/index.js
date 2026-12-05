@@ -453,8 +453,14 @@ async function updateLastLogin(accountId) {
 async function updateAccountPassword(accountId, newPassword) {
     const pool = await getPool();
     const passwordHash = await bcrypt.hash(newPassword, 10);
-    const query = `UPDATE accounts SET password_hash = ? WHERE id = ?`;
-    await pool.execute(query, [passwordHash, accountId]);
+    const stamp = Math.floor(Date.now() / 1000);
+    // 改密作废此前签发的 JWT。force_logout_at 取当前秒；新 token 的 iat 与它相等仍有效（比较用 <）。
+    try {
+        await pool.execute('UPDATE accounts SET password_hash=?, force_logout_at=? WHERE id=?', [passwordHash, stamp, accountId]);
+    } catch (e) {
+        if (!/Unknown column/i.test(e.message || '')) throw e;
+        await pool.execute('UPDATE accounts SET password_hash=? WHERE id=?', [passwordHash, accountId]);
+    }
 }
 
 async function updateAccountUsername(accountId, newUsername) {
@@ -962,7 +968,12 @@ app.post('/account/change-password', authMiddleware, async (req, res) => {
         }
 
         await updateAccountPassword(req.account.account_id, new_password);
-        return res.json({ code: 200, msg: '密码修改成功' });
+        const newToken = generateToken({
+            id: req.account.account_id,
+            email: req.account.email,
+            username: req.account.username
+        });
+        return res.json({ code: 200, msg: '密码修改成功，其他设备需要重新登录', token: newToken });
     } catch (error) {
         console.error('Change Password Error:', error);
         return res.json({ code: 500, msg: '服务器错误' });
@@ -2019,6 +2030,10 @@ app.get('/', async (req, res) => {
         // 部署补丁: 根路径返回首页
         return res.sendFile(path.join(WEB_DIR, 'index.html'));
     }
+    // 旧序列号资料接口。页面已经下线，但 query / getSurveyData 仍能按序列号读出联系方式。
+    if (['generateSerial', 'query', 'debug', 'getSurveyData', 'queryByUserId'].includes(action)) {
+        return res.status(403).json({ code: 403, msg: '请从已授权的配对页面查看资料' });
+    }
     const clientIp = trustedIp(req);
 
     try {
@@ -2146,6 +2161,10 @@ app.post('/', async (req, res) => {
     const clientIp = trustedIp(req);
 
     try {
+        if (['verifyMatch', 'submitSurvey', 'updateSurvey', 'modifySurvey'].includes(action)) {
+            return res.status(410).json({ code: 410, msg: '旧的序列号问卷接口已关闭，请到每周配对、深度交友或个人中心修改资料。' });
+        }
+
         if (action === 'verifyMatch') {
             if (!checkRateLimit(clientIp, 'verifyMatch', 5, 60000)) {
                 return res.json({ code: 429, msg: '请求过于频繁，请稍后再试' });
@@ -2296,7 +2315,7 @@ app.post('/', async (req, res) => {
         return res.json({ code: 400, msg: '无效请求' });
     } catch (error) {
         console.error('POST API Error:', error);
-        return res.json({ code: 500, msg: error.message || '服务器错误' });
+        return res.json({ code: 500, msg: '服务器错误' });
     }
 });
 

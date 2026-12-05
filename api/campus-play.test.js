@@ -243,7 +243,7 @@ assert.match(pwaJs, /controllerchange/);
 assert.match(pwaJs, /updateViaCache:\s*'none'/);
 assert.match(pwaJs, /\.update\(/);
 const appVersion = JSON.parse(fs.readFileSync(path.join(web, 'app-version.json'), 'utf8'));
-assert.equal(appVersion.version, '20261118a');
+assert.equal(appVersion.version, '20261206a');
 const profileHtml = fs.readFileSync(path.join(web, 'profile.html'), 'utf8');
 assert.match(profileHtml, /新手任务/);
 assert.equal(profileHtml.includes('资料完善度'), false);

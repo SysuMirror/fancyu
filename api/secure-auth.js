@@ -92,7 +92,8 @@ module.exports = function(app, { getPool, generateToken, authMiddleware, transpo
         if(typeof b.new_password!=='string'||b.new_password.length<8||b.new_password.length>72)return res.status(400).json({code:400,msg:'密码需为 8–72 位'});
         if(!await check(email,'reset',b.code))return res.status(400).json({code:400,msg:'验证码错误或已过期'});
         const pool=await getPool();
-        try { await pool.execute('UPDATE accounts SET password_hash=?, must_reset_password=0 WHERE email=?',[await bcrypt.hash(b.new_password,10),email]); }
+        const stamp=Math.floor(Date.now()/1000);
+        try { await pool.execute('UPDATE accounts SET password_hash=?, must_reset_password=0, force_logout_at=? WHERE email=?',[await bcrypt.hash(b.new_password,10),stamp,email]); }
         catch(e){ if(!/Unknown column/i.test(e.message||''))throw e; await pool.execute('UPDATE accounts SET password_hash=? WHERE email=?',[await bcrypt.hash(b.new_password,10),email]); }
         res.json({code:200,msg:'密码已更新，请重新登录'});
     }));

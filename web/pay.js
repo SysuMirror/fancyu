@@ -13,6 +13,7 @@
     const r = await fetch('/api' + path, {
       method: opts.body ? 'POST' : 'GET',
       headers: { 'Content-Type': 'application/json', ...(token() ? { 'Authorization': 'Bearer ' + token() } : {}) },
+      signal: AbortSignal.timeout(15000),
       ...(opts.body ? { body: JSON.stringify(opts.body) } : {})
     });
     const j = await r.json().catch(() => ({}));
@@ -70,29 +71,42 @@
     }
   }
 
+  let pollTick = null, pollBusy = false;
+  function stopPoll(btn, msg) {
+    clearInterval(pollTimer);
+    pollTick = null;
+    if (btn) btn.disabled = false;
+    const s = document.getElementById('pstatus');
+    if (s && msg) s.textContent = msg;
+  }
   function poll(outTradeNo, btn) {
     clearInterval(pollTimer);
-    let n = 0;
-    pollTimer = setInterval(async () => {
+    let n = 0, misses = 0;
+    pollTick = async () => {
+      if (!pollTick || document.hidden || pollBusy) return;
+      pollBusy = true;
       n++;
       try {
         const j = await api('/pay/order/' + encodeURIComponent(outTradeNo));
+        misses = 0;
         if (j.order.paid) {
-          clearInterval(pollTimer);
-          if (btn) btn.disabled = false;
+          stopPoll(btn);
           const s = document.getElementById('pstatus');
           if (s) s.outerHTML = '<div class="ok">✓ 支付成功，权益已发放</div>';
           loadEntitlements(); loadOrders();
+          return;
         }
-      } catch (e) { /* 继续轮询 */ }
-      if (n > 150) { // ~10 分钟
-        clearInterval(pollTimer);
-        if (btn) btn.disabled = false;
+      } catch (e) {
+        misses++;
         const s = document.getElementById('pstatus');
-        if (s) s.textContent = '已超时，请刷新页面查看支付结果。';
-      }
-    }, 4000);
+        if (s && misses >= 2) s.textContent = '网络不稳定，仍在确认支付结果…';
+      } finally { pollBusy = false; }
+      if (n > 150) stopPoll(btn, '已超时，请刷新页面查看支付结果。');
+    };
+    pollTimer = setInterval(pollTick, 4000);
   }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && pollTick) pollTick(); });
+  window.addEventListener('online', () => { if (pollTick) pollTick(); });
 
   itemsEl.addEventListener('click', e => {
     const b = e.target.closest('button[data-key]'); if (!b) return;

@@ -185,9 +185,7 @@ async function getPool() {
             waitForConnections: true,
             connectionLimit: 10,
             queueLimit: 0,
-            connectTimeout: 10000,
-            acquireTimeout: 10000,
-            timeout: 60000,
+            connectTimeout: 10000, // 只保留建连超时；连接池等待和语句超时这两个旧选项，这个驱动不接受
             enableKeepAlive: true,
             keepAliveInitialDelay: 10000
         });

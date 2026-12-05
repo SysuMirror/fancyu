@@ -5,6 +5,71 @@ const fail=(status,msg)=>{throw Object.assign(Error(msg),{status});};
 const positive=x=>{const n=Number(x);if(!Number.isSafeInteger(n)||n<1)fail(400,'编号无效');return n;};
 const json=x=>typeof x==='string'?JSON.parse(x):x;
 const RECALL_MS=2*60*1000; // 发送后 2 分钟内可撤回
+
+function lastPreview(row) {
+  if (!row) return '';
+  if (row.deleted_at) return '[已撤回]';
+  const text = String(row.body == null ? '' : row.body).trim();
+  return text || (row.image_id ? '[图片]' : '');
+}
+// 会话列表的可见性与 access() 对齐：双方都是已验证、未封禁、未被每周禁赛，且没有拉黑。
+// 表名只来自 TABLES，调用方传入的 mode 对不上就返回空串。
+function roomListSql(mode) {
+  const table = TABLES[mode];
+  if (!table) return '';
+  const cards = mode === 'buddy'
+    ? ' AND EXISTS (SELECT 1 FROM friend_cards fa WHERE fa.id=p.a_card AND fa.deleted=0) AND EXISTS (SELECT 1 FROM friend_cards fb WHERE fb.id=p.b_card AND fb.deleted=0) AND p.a_card<>p.b_card'
+    : '';
+  return `SELECT p.id, IF(p.a_id=?,p.b_id,p.a_id) AS other_id, o.username AS name
+    FROM ${table} p
+    JOIN accounts self_acc ON self_acc.id=?
+    JOIN accounts o ON o.id=IF(p.a_id=?,p.b_id,p.a_id)
+    JOIN verified_students self_ver ON self_ver.account_id=self_acc.id AND self_ver.email=self_acc.email
+    JOIN verified_students other_ver ON other_ver.account_id=o.id AND other_ver.email=o.email
+    LEFT JOIN daily_settings self_set ON self_set.account_id=self_acc.id
+    LEFT JOIN daily_settings other_set ON other_set.account_id=o.id
+    LEFT JOIN weekly_match_bans self_ban ON self_ban.account_id=self_acc.id
+    LEFT JOIN weekly_match_bans other_ban ON other_ban.account_id=o.id
+    WHERE (p.a_id=? OR p.b_id=?) AND p.status='connected' AND p.a_id<>p.b_id
+      AND COALESCE(self_set.banned,0)=0 AND COALESCE(other_set.banned,0)=0
+      AND self_ban.account_id IS NULL AND other_ban.account_id IS NULL
+      AND NOT EXISTS (SELECT 1 FROM daily_blocks blk WHERE (blk.owner_id=p.a_id AND blk.target_id=p.b_id) OR (blk.owner_id=p.b_id AND blk.target_id=p.a_id))${cards}
+    ORDER BY p.id DESC LIMIT 100`;
+}
+async function listRooms(c, id) {
+  const rooms = [];
+  const [hiddenRows] = await c.execute('SELECT mode,pair_id,hidden_at FROM user_chat_hidden WHERE account_id=?', [id]);
+  const hidden = new Map(hiddenRows.map(r => [r.mode + ':' + r.pair_id, new Date(r.hidden_at).getTime()]));
+  for (const mode of Object.keys(TABLES)) {
+    const [rows] = await c.execute(roomListSql(mode), [id, id, id, id, id]);
+    if (!rows.length) continue;
+    const ids = rows.map(r => Number(r.id));
+    const marks = ids.map(() => '?').join(',');
+    const [lasts] = await c.execute(
+      `SELECT m.pair_id,m.id,m.body,m.image_id,m.deleted_at,m.created_at FROM user_chat_messages m JOIN (SELECT pair_id, MAX(id) max_id FROM user_chat_messages WHERE mode=? AND pair_id IN (${marks}) GROUP BY pair_id) t ON t.max_id=m.id AND t.pair_id=m.pair_id WHERE m.mode=?`,
+      [mode, ...ids, mode]);
+    const [unreads] = await c.execute(
+      `SELECT m.pair_id, COUNT(*) unread FROM user_chat_messages m LEFT JOIN user_chat_reads r ON r.mode=m.mode AND r.pair_id=m.pair_id AND r.account_id=? WHERE m.mode=? AND m.pair_id IN (${marks}) AND m.sender_id<>? AND m.id>COALESCE(r.last_read,0) GROUP BY m.pair_id`,
+      [id, mode, ...ids, id]);
+    const lastBy = new Map(lasts.map(m => [Number(m.pair_id), m]));
+    const unreadBy = new Map(unreads.map(m => [Number(m.pair_id), Number(m.unread)]));
+    for (const row of rows) {
+      const pairId = Number(row.id);
+      const last = lastBy.get(pairId);
+      const stamp = last && last.created_at ? new Date(last.created_at).getTime() : 0;
+      const hiddenAt = hidden.get(mode + ':' + pairId);
+      if (hiddenAt && hiddenAt >= stamp) continue;
+      rooms.push({ mode, pair_id: pairId, name: row.name, unread: unreadBy.get(pairId) || 0, last_id: last ? Number(last.id) : 0, last_preview: lastPreview(last), updated_at: last && last.created_at || null });
+    }
+  }
+  rooms.sort((a, b) => b.last_id - a.last_id);
+  const history = require('./match-history');
+  const archived = [];
+  for (const mode of Object.keys(TABLES)) for (const h of await history(c, id, mode, 30)) archived.push(h);
+  archived.sort((a, b) => String(b.ended_at || '').localeCompare(String(a.ended_at || '')));
+  return { rooms, unread: rooms.reduce((n, r) => n + r.unread, 0), archived };
+}
+
 module.exports=function(app,{getPool,authMiddleware,adminAuthMiddleware,daily,verifyToken,uploads,notify:notifier,now=()=>new Date()}){
  let ready;const sockets=new Map();
  function ensureSchema(){if(!ready)ready=(async()=>{const p=await getPool();for(const sql of fs.readFileSync(path.join(__dirname,'chat-schema.sql'),'utf8').split(';').map(x=>x.trim()).filter(Boolean))await p.query(sql);
@@ -24,10 +89,10 @@ module.exports=function(app,{getPool,authMiddleware,adminAuthMiddleware,daily,ve
   const [members]=await c.execute('SELECT a.id,a.username FROM accounts a JOIN verified_students v ON v.account_id=a.id AND v.email=a.email LEFT JOIN daily_settings d ON d.account_id=a.id LEFT JOIN weekly_match_bans b ON b.account_id=a.id WHERE a.id IN (?,?) AND COALESCE(d.banned,0)=0 AND b.account_id IS NULL',[p.a_id,p.b_id]);
   if(members.length!==2)fail(403,'当前账号状态不允许聊天');
   if(mode==='buddy'){const [[{n}]]=await c.execute('SELECT COUNT(*) n FROM friend_cards WHERE id IN (?,?) AND deleted=0',[p.a_card,p.b_card]);if(Number(n)!==2)fail(409,'搭子卡已删除，会话已结束');}
-  const other=p.a_id===id?p.b_id:p.a_id;return {p,other,name:members.find(x=>x.id===other).username};
+  const other=Number(p.a_id)===Number(id)?p.b_id:p.a_id;const peer=members.find(x=>Number(x.id)===Number(other));if(!peer)fail(403,'当前账号状态不允许聊天');return {p,other,name:peer.username};
  }
  function notify(ids){for(const id of ids)for(const ws of sockets.get(id)||[])if(ws.readyState===1&&ws.bufferedAmount<8192)ws.send('{"type":"refresh"}');}
- const route=fn=>async(req,res)=>{res.setHeader('Cache-Control','no-store');try{await ensureSchema();const result=await daily.transaction(c=>fn(req,c));const {notify:recipients,...data}=result;res.json({code:200,...data});if(recipients)notify(recipients);}catch(e){console.error('Chat:',e.status||e.code||e.name);res.status(e.status||503).json({code:e.status||503,msg:e.status?e.message:'聊天暂时不可用，请稍后重试'});}};
+ const route=fn=>async(req,res)=>{res.setHeader('Cache-Control','no-store');try{await ensureSchema();const result=await daily.transaction(c=>fn(req,c));const {notify:recipients,...data}=result;res.json({code:200,...data});if(recipients)notify(recipients);}catch(e){console.error('Chat:',e.status||e.code||e.name,e.name==='ReferenceError'?e.message:'');res.status(e.status||503).json({code:e.status||503,msg:e.status?e.message:'聊天暂时不可用，请稍后重试'});}};
  async function exchange(c,id,mode,pairId,p){
   const [rows]=await c.execute('SELECT account_id,wechat,channel FROM user_chat_exchange WHERE mode=? AND pair_id=?',[mode,pairId]);
   const mine=rows.find(x=>x.account_id===id),other=rows.find(x=>x.account_id===(p.a_id===id?p.b_id:p.a_id));
@@ -55,21 +120,7 @@ module.exports=function(app,{getPool,authMiddleware,adminAuthMiddleware,daily,ve
   }catch(e){/* 资料源缺失时只保留昵称与头像 */}
   return card;
  }
- app.get('/account/chat',authMiddleware,route(async(req,c)=>{
-  const id=req.account.account_id,rooms=[];
-  const [hiddenRows]=await c.execute('SELECT mode,pair_id,hidden_at FROM user_chat_hidden WHERE account_id=?',[id]);
-  const hidden=new Map(hiddenRows.map(r=>[r.mode+':'+r.pair_id,new Date(r.hidden_at).getTime()]));
-  for(const [mode,table]of Object.entries(TABLES)){const [rows]=await c.execute(`SELECT id FROM ${table} WHERE (a_id=? OR b_id=?) AND status='connected' ORDER BY id DESC LIMIT 100`,[id,id]);
-   for(const row of rows){let a;try{a=await access(c,id,mode,row.id);}catch(e){if(e.status)continue;throw e;}
-    const [[counts]]=await c.execute('SELECT COUNT(*) unread,MAX(id) last_id FROM user_chat_messages WHERE mode=? AND pair_id=? AND sender_id<>? AND id>COALESCE((SELECT last_read FROM user_chat_reads WHERE mode=? AND pair_id=? AND account_id=?),0)',[mode,row.id,id,mode,row.id,id]);
-    const [last]=await c.execute('SELECT id,body,image_id,deleted_at,created_at FROM user_chat_messages WHERE mode=? AND pair_id=? ORDER BY id DESC LIMIT 1',[mode,row.id]);
-    const stamp=last[0]?.created_at?new Date(last[0].created_at).getTime():0;
-    const hiddenAt=hidden.get(mode+':'+row.id);
-    if(hiddenAt&&hiddenAt>=stamp)continue; // 隐藏后没有新消息 → 不出现
-    rooms.push({mode,pair_id:row.id,name:a.name,unread:Number(counts.unread),last_id:last[0]?.id||0,last_preview:last[0]?(last[0].deleted_at?'[已撤回]':String(last[0].body).trim()||(last[0].image_id?'[图片]':'')):'',updated_at:last[0]?.created_at||null});
-   }
-  }rooms.sort((a,b)=>b.last_id-a.last_id);const history=require('./match-history');const archived=[];for(const mode of Object.keys(TABLES))for(const h of await history(c,id,mode,30))archived.push(h);archived.sort((a,b)=>String(b.ended_at||'').localeCompare(String(a.ended_at||'')));return {rooms,unread:rooms.reduce((n,r)=>n+r.unread,0),archived};
- }));
+ app.get('/account/chat',authMiddleware,route(async(req,c)=>listRooms(c,req.account.account_id)));
  // 聊天内搜索：只搜「我参与且仍连接」的会话。三线各 UNION 一段，靠 JOIN 配对表把可见性收在 SQL 里。
  app.get('/account/chat/search',authMiddleware,route(async(req,c)=>{
   const id=req.account.account_id,q=String(req.query.q||'').trim();
@@ -233,3 +284,6 @@ module.exports=function(app,{getPool,authMiddleware,adminAuthMiddleware,daily,ve
  }
  return {ensureSchema,attach,access,notify};
 };
+module.exports.lastPreview=lastPreview;
+module.exports.roomListSql=roomListSql;
+module.exports.listRooms=listRooms;

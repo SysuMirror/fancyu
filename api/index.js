@@ -739,6 +739,9 @@ const daily = require('./daily')(app, {getPool,authMiddleware,adminAuthMiddlewar
 const secureAuth = require('./secure-auth')(app, {getPool,generateToken,authMiddleware,transporter,clientIp:trustedIp,
     emailConfigured:!!SMTP_PASSWORD,from:FROM_ALIAS+' <'+ACCOUNT_NAME+'>',ensureSchema:daily.ensureSchema,secret:JWT_SECRET});
 
+// UniSSO 单点登录（OAuth2 授权码 + PKCE；另含供 unisso 上游代理的账密验证端点）
+const unissoSso = require('./unisso-sso')(app, {getPool,generateToken,secret:JWT_SECRET,clientIp:trustedIp});
+
 const studentVerification = require('./verification-guard')(app,{getPool,ensureSchema:daily.ensureSchema,authMiddleware});
 
 // 账号处置（封禁/解封/强制下线/重置密码/重发验证）+ 统一审计

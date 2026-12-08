@@ -576,6 +576,9 @@
 
         <div id="msg" class="msg"></div>
 
+        <a class="btn" id="unissoBtn" href="/oauth/unisso/start" style="display:block;text-align:center;text-decoration:none;margin-bottom:14px;">使用 UniSSO 登录</a>
+        <div class="or-divider"><span>或</span></div>
+
         <form id="loginForm">
             <div class="form-group">
                 <label for="loginPrefix">学校邮箱</label>
@@ -763,6 +766,21 @@
         if (new URLSearchParams(window.location.search).get('banned') === '1') {
             showMsg('该账号已被封禁，无法继续使用。如需申诉请联系管理员。', 'error');
         }
+
+        // UniSSO 登录失败/取消回流提示（?sso=denied|error|state|token|...）
+        (function () {
+            const tag = new URLSearchParams(window.location.search).get('sso');
+            if (!tag) return;
+            const map = {
+                denied: '你取消了 UniSSO 授权。',
+                state: '登录状态校验失败，请重新发起 UniSSO 登录。',
+                expired: '登录会话已过期，请重新发起 UniSSO 登录。',
+                token: 'UniSSO 令牌交换失败，请稍后重试。',
+                userinfo: '未能获取 UniSSO 用户信息，请稍后重试。',
+                emailconflict: '该 UniSSO 邮箱已被其他账号使用，请联系管理员处理。'
+            };
+            showMsg(map[tag] || 'UniSSO 登录失败，请稍后重试。', 'error');
+        })();
 
         // 弹窗打开前聚焦的元素，关闭后还原焦点（键盘用户不会丢失位置）
         let lastFocused = null;

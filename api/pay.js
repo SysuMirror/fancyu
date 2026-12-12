@@ -1,4 +1,12 @@
 'use strict';
+// 回调或查单里如果带了 amount_cents，必须和下单金额一致才发货。缺字段时保持原行为。
+function paidAmountMatches(orderCents, raw) {
+    if (!raw || typeof raw !== 'object') return true;
+    if (!Object.prototype.hasOwnProperty.call(raw, 'amount_cents') || raw.amount_cents === null || raw.amount_cents === '') return true;
+    const n = Number(raw.amount_cents);
+    return Number.isInteger(n) && n === Number(orderCents);
+}
+
 /**
  * 通用支付接入模块（sysudate 作为 consumer）。
  *
@@ -325,7 +333,8 @@ module.exports = function payModule(app, ctx) {
             res.json({ code: 200, msg: 'ok' });
         } catch (e) {
             console.error('[pay] notify failed:', e.message);
-            res.status(500).json({ code: 500, msg: '回调处理失败' });
+            const status = e.status >= 400 && e.status < 600 ? e.status : 500;
+            res.status(status).json({ code: status, msg: status === 409 ? '回调未接受' : '回调处理失败' });
         }
     });
 
@@ -335,6 +344,11 @@ module.exports = function payModule(app, ctx) {
         if (!rows.length) { console.error('[pay] notify for unknown order', outTradeNo); return; }
         const order = rows[0];
         if (order.status === 'paid') return;
+        if (!paidAmountMatches(order.amount_cents, raw)) {
+            const err = new Error('支付金额与订单不一致');
+            err.status = 409;
+            throw err;
+        }
 
         // 商品时长（天）→ 权益到期时间；未设置=永久
         let expiresAt = null;
@@ -344,9 +358,10 @@ module.exports = function payModule(app, ctx) {
             if (days > 0) expiresAt = new Date(Date.now() + days * 86400000);
         } catch (e) { /* 忽略 */ }
 
-        await pool.execute(
+        const [updated] = await pool.execute(
             `UPDATE pay_orders SET status='paid', transaction_id=?, paid_at=NOW(), raw_notify=? WHERE out_trade_no=? AND status<>'paid'`,
             [transactionId, JSON.stringify(raw || {}), outTradeNo]);
+        if (!updated.affectedRows) return;
         if (order.account_id) {
             await pool.execute(
                 `INSERT IGNORE INTO pay_entitlements (account_id, item_key, resource_id, out_trade_no, expires_at) VALUES (?,?,?,?,?)`,
@@ -430,3 +445,5 @@ module.exports = function payModule(app, ctx) {
 
     return { ensureSchema, settlePaid };
 };
+
+module.exports.paidAmountMatches = paidAmountMatches;

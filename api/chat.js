@@ -210,6 +210,16 @@ module.exports=function(app,{getPool,authMiddleware,adminAuthMiddleware,daily,ve
    if(set.delete(ws))roomTell(key,ws.identity.account_id,{type:'presence',key,online:false});
    if(!set.size)rooms.delete(key);}
  }
+ async function sessionLive(decoded){
+  if(!decoded)return false;
+  const pool=await getPool();
+  let row;
+  try{const [rows]=await pool.execute('SELECT id,banned,force_logout_at FROM accounts WHERE id=?',[decoded.account_id]);row=rows[0];}
+  catch(e){if(!/Unknown column/i.test(e.message||''))throw e;const [rows]=await pool.execute('SELECT id FROM accounts WHERE id=?',[decoded.account_id]);row=rows[0];}
+  if(!row||row.banned)return false;
+  if(row.force_logout_at&&Number(decoded.iat||0)<Number(row.force_logout_at))return false;
+  return true;
+ }
  function attach(server){const {WebSocketServer}=require('ws'),wss=new WebSocketServer({noServer:true,maxPayload:8192,perMessageDeflate:false});
   server.on('upgrade',(req,socket,head)=>{if(req.url!=='/api/chat/socket')return socket.destroy();const origin=req.headers.origin;try{if(origin&&new URL(origin).host!==req.headers.host)return socket.destroy();}catch{return socket.destroy();}if(wss.clients.size>=500)return socket.destroy();wss.handleUpgrade(req,socket,head,ws=>wss.emit('connection',ws));});
   wss.on('connection',ws=>{let identity=null,busy=false;ws.rooms=new Map();const timeout=setTimeout(()=>ws.close(1008,'请登录'),5000);ws.on('error',()=>{});
@@ -217,7 +227,7 @@ module.exports=function(app,{getPool,authMiddleware,adminAuthMiddleware,daily,ve
    if(!identity){
     if(msg.type!=='auth')return ws.close(1008,'不支持的操作');
     busy=true;
-    try{const decoded=verifyToken(msg.token);if(!decoded)throw Error();const [r]=await(await getPool()).execute('SELECT id FROM accounts WHERE id=?',[decoded.account_id]);if(!r.length||ws.readyState!==1)throw Error();if((sockets.get(decoded.account_id)?.size||0)>=3)throw Error();identity=decoded;ws.identity=decoded;ws.token=msg.token;ws.alive=true;clearTimeout(timeout);if(!sockets.has(identity.account_id))sockets.set(identity.account_id,new Set());sockets.get(identity.account_id).add(ws);ws.send('{"type":"ready"}');}
+    try{const decoded=verifyToken(msg.token);if(!decoded||!await sessionLive(decoded)||ws.readyState!==1)throw Error();if((sockets.get(decoded.account_id)?.size||0)>=3)throw Error();identity=decoded;ws.identity=decoded;ws.token=msg.token;ws.alive=true;clearTimeout(timeout);if(!sockets.has(identity.account_id))sockets.set(identity.account_id,new Set());sockets.get(identity.account_id).add(ws);ws.send('{"type":"ready"}');}
     catch{ws.close(1008,'登录失效');}finally{busy=false;}
     return;
    }
@@ -229,7 +239,7 @@ module.exports=function(app,{getPool,authMiddleware,adminAuthMiddleware,daily,ve
   });
   ws.on('pong',()=>{ws.alive=true;});
   ws.on('close',()=>{clearTimeout(timeout);if(identity){leaveAllRooms(ws);const set=sockets.get(identity.account_id);set?.delete(ws);if(!set?.size)sockets.delete(identity.account_id);}});});
-  const timer=setInterval(()=>{for(const ws of wss.clients){if(!ws.token)continue;if(!verifyToken(ws.token)||!ws.alive){ws.terminate();continue;}ws.alive=false;ws.ping();}},25000);timer.unref();wss.on('close',()=>clearInterval(timer));return wss;
+  const timer=setInterval(()=>{for(const ws of wss.clients){if(!ws.token)continue;const decoded=verifyToken(ws.token);if(!decoded||!ws.alive){ws.terminate();continue;}sessionLive(decoded).then(ok=>{if(!ok)ws.terminate();}).catch(()=>ws.terminate());ws.alive=false;ws.ping();}},25000);timer.unref();wss.on('close',()=>clearInterval(timer));return wss;
  }
  return {ensureSchema,attach,access,notify};
 };

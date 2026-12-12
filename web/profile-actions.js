@@ -45,7 +45,8 @@
             });
             const result = await res.json();
             if (result.code === 200) {
-                showToast('密码修改成功');
+                if (result.token) { try { localStorage.setItem('token', result.token); } catch (e) { /* 保留当前页提示 */ } }
+                showToast('密码修改成功，其他设备需要重新登录');
                 closeModal('passwordModal');
                 document.getElementById('oldPassword').value = '';
                 document.getElementById('newPassword').value = '';

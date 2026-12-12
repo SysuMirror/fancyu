@@ -45,7 +45,7 @@ let otherLastRead = 0;         // 对方已读到的消息 id
 let hasMoreOlder = false;
 let exchangeState = {};
 let ws = null, wsRetry = 0, userClosed = false, wasOffline = false, everConnected = false;
-let refreshTimer = null, fetching = false, again = false;
+let refreshTimer = null, reconnectTimer = null, pollTimer = null, lastKick = 0, fetching = false, again = false;
 let lastRead = 0, initial = true;
 let reportTarget = null;       // 待举报的消息 id
 let confirmAction = null;      // 待确认的动作（block/close）
@@ -63,11 +63,18 @@ function updateTitle(unread) {
 
 /* ---------- API ---------- */
 async function api(path = '', method = 'GET', body) {
-  const r = await fetch('/api/account/chat' + path, {
-    method,
-    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-    ...(body ? { body: JSON.stringify(body) } : {})
-  });
+  let r;
+  try {
+    r = await fetch('/api/account/chat' + path, {
+      method,
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(20000),
+      ...(body ? { body: JSON.stringify(body) } : {})
+    });
+  } catch (e) {
+    if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) throw Error('网络较慢，请稍后重试');
+    throw Error('网络不可用，请稍后重试');
+  }
   const j = await r.json();
   if (r.status === 401) {
     userClosed = true; ws?.close();
@@ -498,7 +505,10 @@ function renderAll() {
   const frag = document.createDocumentFragment();
   const all = [
     ...msgs,
-    ...pendingMsgs.map(p => ({ ...p, mine: true, pending: true, failed: p.failed }))
+    ...pendingMsgs.map(p => ({
+      ...p, mine: true, pending: true, failed: p.failed,
+      image: p.image_id ? '/api/account/uploads/' + p.image_id : null
+    }))
   ];
   if (!all.length) {
     const p = document.createElement('p');
@@ -695,38 +705,57 @@ async function uploadImage(file) {
   if (!/^image\/(jpeg|png|webp)$/.test(file.type)) { toast('只支持 JPEG / PNG / WebP 图片'); return; }
   if (file.size > MAX_IMAGE) { toast('图片过大（上限 5MB）'); return; }
   const selected = key(current);
+  const note = $('message').value.trim();
   $('notice').textContent = '正在上传图片…';
+  let imageId;
   try {
     const r = await fetch('/api/account/uploads?scope=chat&mode=' + encodeURIComponent(current.mode)
       + '&pair_id=' + current.pair_id, {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + token, 'Content-Type': file.type },
-      body: file
+      body: file,
+      signal: AbortSignal.timeout(20000)
     });
     const j = await r.json();
     if (!r.ok || j.code !== 200) throw Error(j.msg || '图片上传失败');
-    $('notice').textContent = '';
-    const note = $('message').value.trim();
-    if (note) { $('message').value = ''; autoGrow(); updateCounter(); }
-    if (!current || key(current) !== selected) return;
-    await sendImage(j.id, note);
-  } catch (e) { $('notice').textContent = e.message; }
-}
-async function sendImage(imageId, body) {
-  if (!current) return;
-  const selected = key(current);
+    imageId = j.id;
+  } catch (e) {
+    $('notice').textContent = (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) ? '图片上传超时，文字还在输入框里' : e.message;
+    return;
+  }
+  if (!current || key(current) !== selected) {
+    $('notice').textContent = '图片已上传，但你已离开该会话。回到原会话后可再发一次。';
+    return;
+  }
+  if ($('message').value.trim() === note) { $('message').value = ''; autoGrow(); updateCounter(); }
+  const pending = { client_id: crypto.randomUUID(), body: note, image_id: imageId, created_at: new Date().toISOString() };
+  pendingMsgs.push(pending);
   $('notice').textContent = '';
+  renderAll();
+  $('messages').scrollTop = $('messages').scrollHeight;
+  await deliverPendingImage(pending);
+}
+async function deliverPendingImage(p) {
+  if (!current || !p) return;
+  const selected = key(current);
   try {
-    const j = await api(prefix() + '/messages', 'POST', { body, client_id: crypto.randomUUID(), image_id: imageId });
+    const j = await api(prefix() + '/messages', 'POST', { body: p.body || '', client_id: p.client_id, image_id: p.image_id });
     if (!current || key(current) !== selected) return;
+    const idx = pendingMsgs.findIndex(x => x.client_id === p.client_id);
+    if (idx >= 0) pendingMsgs.splice(idx, 1);
     if (!msgsById.has(j.id)) {
-      const m = { id: j.id, body: body || '', image: '/api/account/uploads/' + imageId, mine: true, created_at: new Date().toISOString() };
+      const m = { id: j.id, body: p.body || '', image: '/api/account/uploads/' + p.image_id, mine: true, created_at: new Date().toISOString(), client_id: p.client_id };
       msgsById.set(j.id, m); msgs.push(m); msgs.sort((a, b) => a.id - b.id);
     }
+    $('notice').textContent = '';
     renderAll();
     $('messages').scrollTop = $('messages').scrollHeight;
     await markRead();
-  } catch (e) { $('notice').textContent = e.message; }
+  } catch (e) {
+    p.failed = true;
+    renderAll();
+    $('notice').textContent = e.message + '；图片已保留，可点「重试」。';
+  }
 }
 
 /* ---------- 乐观发送 ---------- */
@@ -779,7 +808,8 @@ async function retryPending(client_id) {
   if (!p || !current) return;
   p.failed = false;
   renderAll();
-  await deliver(client_id, p.body);
+  if (p.image_id) await deliverPendingImage(p);
+  else await deliver(client_id, p.body);
 }
 
 /* ---------- 输入交互 ---------- */
@@ -912,6 +942,9 @@ $('block').onclick = () => askConfirm('屏蔽对方',
   '屏蔽后停止聊天和资料访问，确认屏蔽吗？', 'block');
 
 /* ---------- 实时连接（WS + 指数退避）与轮询兜底 ---------- */
+function socketLive() {
+  return ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING);
+}
 function schedule() {
   clearTimeout(refreshTimer);
   refreshTimer = setTimeout(() => {
@@ -921,6 +954,31 @@ function schedule() {
     }
   }, 200);
 }
+function armPoll() {
+  clearInterval(pollTimer);
+  // 套接字通着时只做慢速兜底；断线期间加快补收，不必干等退避。
+  const wait = ws && ws.readyState === WebSocket.OPEN ? 60000 : 8000;
+  pollTimer = setInterval(() => {
+    if (document.hidden) return;
+    loadRooms().catch(() => {});
+    refresh();
+  }, wait);
+}
+function scheduleReconnect() {
+  clearTimeout(reconnectTimer);
+  const delay = Math.min(30000, 1000 * 2 ** Math.min(wsRetry, 5)) + Math.random() * 500;
+  wsRetry++;
+  reconnectTimer = setTimeout(connect, delay);
+}
+function kickReconnect() {
+  if (userClosed || socketLive()) return;
+  const t = Date.now();
+  if (t - lastKick < 1000) return;
+  lastKick = t;
+  clearTimeout(reconnectTimer);
+  wsRetry = 0;
+  connect();
+}
 function setOffline(off) {
   // 只有「连上过再断」才亮黄条；部分入口不支持 WS 升级，靠轮询兜底，不打扰用户
   $('offlineBar').hidden = !(off && everConnected);
@@ -928,15 +986,18 @@ function setOffline(off) {
   if (off && everConnected) wasOffline = true;
 }
 function connect() {
-  if (userClosed) return;
-  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://')
+  if (userClosed || socketLive()) return;
+  const sock = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://')
     + location.host + '/api/chat/socket');
-  ws.onopen = () => ws.send(JSON.stringify({ type: 'auth', token }));
-  ws.onmessage = e => {
+  ws = sock;
+  armPoll();
+  const openTimer = setTimeout(() => { if (sock.readyState === WebSocket.CONNECTING) sock.close(); }, 10000);
+  sock.onopen = () => sock.send(JSON.stringify({ type: 'auth', token }));
+  sock.onmessage = e => {
     try {
       const j = JSON.parse(e.data);
       if (j.type === 'ready') {
-        wsRetry = 0; everConnected = true; setOffline(false);
+        wsRetry = 0; everConnected = true; setOffline(false); armPoll();
         if (wasOffline) { wasOffline = false; toast('已恢复实时连接'); }
         // 断线重连后服务器不知道我在哪个房间，重报一次在线
         if (joinedKey) { peerOnline = null; wsSend({ type: 'presence', ...roomKeyArgs(joinedKey), online: true }); paintPresence(); }
@@ -954,11 +1015,13 @@ function connect() {
       if (j.type === 'typing' && joinedKey && j.key === joinedKey) peerTyping();
     } catch { /* 忽略非 JSON 帧 */ }
   };
-  ws.onerror = () => {};
-  ws.onclose = () => {
-    if (userClosed) return;
+  sock.onerror = () => {};
+  sock.onclose = () => {
+    clearTimeout(openTimer);
+    if (sock !== ws || userClosed) return;
     setOffline(true);
-    setTimeout(connect, Math.min(30000, 1000 * 2 ** Math.min(wsRetry++, 5)) + Math.random() * 500);
+    armPoll();
+    scheduleReconnect();
   };
 }
 
@@ -972,16 +1035,17 @@ function roomsFailed(msg) {
   box.append(p);
 }
 $('backToList').onclick = () => { setView('list'); leaveRoom(); };
-setInterval(() => {
-  if (!document.hidden) {
-    loadRooms().catch(() => {});
-    refresh();
-  }
-}, 20000);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) schedule(); });
+armPoll();
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  kickReconnect();
+  schedule();
+});
+window.addEventListener('online', () => { kickReconnect(); schedule(); });
 window.addEventListener('focus', () => { markRead().catch(() => {}); schedule(); });
 $('messages').addEventListener('scroll', () => markRead().catch(() => {}));
-window.addEventListener('pagehide', () => { userClosed = true; ws?.close(); });
+window.addEventListener('pagehide', () => { userClosed = true; clearTimeout(reconnectTimer); ws?.close(); });
+window.addEventListener('pageshow', () => { userClosed = false; kickReconnect(); schedule(); });
 
 setView('list');
 loadRooms().catch(e => { $('notice').textContent = e.message; toast(e.message); roomsFailed('会话列表读取失败，请稍后重试。'); });
